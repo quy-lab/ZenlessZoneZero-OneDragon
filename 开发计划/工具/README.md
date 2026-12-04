@@ -27,7 +27,7 @@
 1. **前置检查**，任一条不满足就跳过更新：
    - 当前在 `main` 分支（不会帮你切分支）
    - 没有做到一半的 git 操作（合并、变基等）
-   - 被 git 跟踪的文件没有未提交的改动（绝不覆盖）
+   - 被 git 跟踪的文件没有未提交的改动（绝不覆盖）。例外：`开发计划/` 下**没暂存**的文档改动不挡更新。官方代码从不碰这个目录，合并时 git 会原样保留它们，所以任务会话正在改任务卡、路线图时照样能更新。已经 `git add` 暂存的仍然挡，因为那种情况 git 会拒绝合并。
    - 一条龙没在运行
 2. **获取官方代码**：`git fetch upstream`。只认远程名 `upstream`，它此刻指向 CNB 还是 GitHub 都行。
 3. **兼容检查**：新代码比启动器打包时多出来的导入，现在的启动器能不能满足。
@@ -52,7 +52,32 @@
 & 'D:\ZZZ-OneDragon\开发计划\工具\safe_update.cmd' -DryRun   # 演练：只检查，什么都不改，不启动
 ```
 
-其他参数（测试用）：`-NoLaunch` 不启动，`-NoPopup` 不弹窗，`-RepoRoot`、`-RuntimeDir` 指定别的仓库和运行库目录。
+其他参数：
+
+- **测试用**：
+  - `-NoLaunch`：不启动。
+  - `-RepoRoot`、`-RuntimeDir`：指定别的仓库和运行库目录。
+  - `-LauncherPath <程序>`：换一个要启动的程序，用来验证启动参数有没有传到。
+- **无人值守用**：
+  - `-NoPopup`：不弹窗。
+  - `-OneDragon`：启动时加 `--onedragon`，直接跑一条龙。
+  - `-ShutdownSec 60`：启动时加 `--shutdown 60`，跑完 60 秒后关机。
+
+### 每天的定时任务
+
+Windows 计划任务 `ZZZ-OneDragon-Daily-0503` 每天北京时间 05:03 运行。电脑要靠 BIOS 在 05:00 定时开机，并自动登录桌面。
+
+2026-12-04 起，它改成先走安全更新：
+
+```
+safe_update.cmd -NoPopup -OneDragon -ShutdownSec 60
+```
+
+以前它直接启动 `OneDragon-RuntimeLauncher.exe --onedragon --shutdown 60`，绕过了安全更新，不手动打开一条龙的日子就收不到官方更新。
+
+- 原始设置备份在 `D:\ZZZ-OneDragon-备份\定时任务\`。
+- 想改回原样：在 PowerShell 里运行 `Register-ScheduledTask -Xml (Get-Content '<备份文件>' -Raw) -TaskName ZZZ-OneDragon-Daily-0503 -Force`。
+- 定时任务跑的结果看两个日志：安全更新看 `.log\safe_update.log`，一条龙本身看 `.log\log.txt`。
 
 ### 常见提示
 

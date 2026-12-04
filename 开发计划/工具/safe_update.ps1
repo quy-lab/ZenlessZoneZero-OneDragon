@@ -5,7 +5,7 @@
 .DESCRIPTION
     我们关掉了集成启动器自带的自动更新（它会把本地 main 直接重置成官方版本，冲掉我们自己的提交）。
     这个脚本替代它，按顺序做：
-        1. 前置检查：在 main 分支、没有进行中的合并、被跟踪的文件没有未提交改动、一条龙没在运行
+        1. 前置检查：在 main 分支、没有进行中的合并、被跟踪的文件没有未提交改动（开发计划/ 下没暂存的文档改动除外）、一条龙没在运行
         2. git fetch upstream（只认远程名 upstream，不管它此刻指向 CNB 还是 GitHub）
         3. 兼容检查：新代码新增的导入，本机集成启动器（.runtime）能不能满足
         4. 把 upstream/main 合并进本地 main（有冲突就撤销合并，代码保持原样）
@@ -20,7 +20,19 @@
     做完更新后不启动一条龙（测试用）。
 
 .PARAMETER NoPopup
-    有提示时不弹窗，只写日志和控制台（测试用）。
+    有提示时不弹窗，只写日志和控制台（测试用，也用于无人值守的定时任务）。
+
+.PARAMETER OneDragon
+    启动时给一条龙加 --onedragon（直接开始跑一条龙）。定时任务用。
+
+.PARAMETER ShutdownSec
+    大于等于 0 时给一条龙加 --shutdown <秒数>（跑完后延迟关机）。定时任务用，默认不加。
+
+.PARAMETER LauncherPath
+    换一个要启动的程序（测试用，验证启动参数有没有传到）。默认是仓库根目录的 OneDragon-RuntimeLauncher.exe。
+
+.EXAMPLE
+    定时任务（无人值守）：safe_update.cmd -NoPopup -OneDragon -ShutdownSec 60
 #>
 [CmdletBinding()]
 param(
@@ -33,7 +45,10 @@ param(
     [string]$OriginRemote = 'origin',
     [string]$Branch = 'main',
     [int]$FetchTimeoutSec = 60,
-    [int]$PushTimeoutSec = 60
+    [int]$PushTimeoutSec = 60,
+    [switch]$OneDragon,
+    [int]$ShutdownSec = -1,
+    [string]$LauncherPath = ''
 )
 
 Set-StrictMode -Version 2.0
@@ -51,6 +66,16 @@ if ($RuntimeDir -eq '') {
 }
 $script:RuntimeDir = [System.IO.Path]::GetFullPath($RuntimeDir)
 $script:Launcher = Join-Path $script:Root 'OneDragon-RuntimeLauncher.exe'
+if ($LauncherPath -ne '') {
+    $script:Launcher = [System.IO.Path]::GetFullPath($LauncherPath)
+}
+# 交给一条龙的启动参数（定时任务用）
+$script:LauncherArgs = New-Object System.Collections.Generic.List[string]
+if ($OneDragon) { $script:LauncherArgs.Add('--onedragon') }
+if ($ShutdownSec -ge 0) {
+    $script:LauncherArgs.Add('--shutdown')
+    $script:LauncherArgs.Add([string]$ShutdownSec)
+}
 $script:LogFile = Join-Path $script:Root '.log\safe_update.log'
 $script:WorkDir = Join-Path $script:Root '.debug\temp\safe_update'
 $script:GitExe = $null
@@ -149,6 +174,26 @@ function Invoke-Git {
         Write-Log ("  " + $result.Err.Trim()) 'DETAIL'
     }
     return $result
+}
+
+# 我们自己的开发文档目录。官方代码从不碰这里，合并时 git 会原样保留这里没提交的改动，
+# 所以任务会话正在改（还没暂存）的任务卡、路线图不挡更新。已暂存（git add 过）的仍然挡：那种情况 git 会拒绝合并。
+$script:OwnDocsPrefix = '开发计划/'
+
+function Get-DirtyState {
+    $r = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
+    if ($r.ExitCode -ne 0) { return [pscustomobject]@{ Ok = $false; Files = @() } }
+    $files = New-Object System.Collections.Generic.List[string]
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        if ($line.Trim() -eq '' -or $line.Length -le 3) { continue }
+        $path = $line.Substring(3).Trim('"')
+        if ($line[0] -eq ' ' -and $path.StartsWith($script:OwnDocsPrefix)) {
+            Write-Log ('  未提交（开发计划文档，不影响更新）：' + $line) 'DETAIL'
+            continue
+        }
+        $files.Add($line)
+    }
+    return [pscustomobject]@{ Ok = $true; Files = $files.ToArray() }
 }
 
 function Get-GitValue {
@@ -322,9 +367,9 @@ function Invoke-SafeUpdate {
         }
     }
 
-    $r = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
-    if ($r.ExitCode -ne 0) { Stop-Update '读取代码改动状态失败，本次不更新。' }
-    $dirty = @($r.Out -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+    $ds = Get-DirtyState
+    if (-not $ds.Ok) { Stop-Update '读取代码改动状态失败，本次不更新。' }
+    $dirty = @($ds.Files)
     if ($dirty.Count -gt 0) {
         foreach ($d in ($dirty | Select-Object -First 20)) { Write-Log ('  未提交改动：' + $d) 'DETAIL' }
         Stop-Update ("有 {0} 个程序文件被改过但没提交（例如 {1}）。为了不覆盖它们，本次不更新。" -f $dirty.Count, $dirty[0].Trim())
@@ -377,8 +422,8 @@ function Invoke-SafeUpdate {
         foreach ($l in (($r.Out + "`n" + $r.Err) -split "`r?`n")) { if ($l.Trim() -ne '') { Write-Log ('  [合并] ' + $l.TrimEnd()) 'DETAIL' } }
         $abort = Invoke-Git @('merge', '--abort') 60
         $now = (Invoke-Git @('rev-parse', 'HEAD')).Out.Trim()
-        $st = (Invoke-Git @('status', '--porcelain', '--untracked-files=no')).Out.Trim()
-        if ($now -eq $head -and $st -eq '') {
+        $ds = Get-DirtyState
+        if ($now -eq $head -and $ds.Ok -and @($ds.Files).Count -eq 0) {
             Stop-Update '合并官方更新时出现冲突（或失败），已经撤销这次合并，代码保持原样。请让 Claude 处理冲突。'
         }
         Stop-Update '合并官方更新失败，而且没能完全撤销！代码可能处于半合并状态，请尽快让 Claude 处理（日志 .log\safe_update.log）。'
@@ -386,8 +431,8 @@ function Invoke-SafeUpdate {
 
     $newHead = Get-GitValue @('rev-parse', 'HEAD') '合并后版本'
     $r = Invoke-Git @('merge-base', '--is-ancestor', $up, $newHead)
-    $st = (Invoke-Git @('status', '--porcelain', '--untracked-files=no')).Out.Trim()
-    if ($r.ExitCode -ne 0 -or $st -ne '') {
+    $ds = Get-DirtyState
+    if ($r.ExitCode -ne 0 -or -not $ds.Ok -or @($ds.Files).Count -gt 0) {
         Add-Warning '合并后检查没通过（版本或文件状态不对），请让 Claude 看一下日志 .log\safe_update.log。'
         return
     }
@@ -445,8 +490,14 @@ function Start-OneDragon {
         Add-Warning "找不到 $($script:Launcher)，没法启动一条龙。"
         return
     }
-    Start-Process -FilePath $script:Launcher -WorkingDirectory $script:Root
-    Write-Log '已启动一条龙。' 'OK'
+    if ($script:LauncherArgs.Count -gt 0) {
+        $argText = $script:LauncherArgs -join ' '
+        Start-Process -FilePath $script:Launcher -WorkingDirectory $script:Root -ArgumentList $argText
+        Write-Log ("已启动一条龙，启动参数：{0}" -f $argText) 'OK'
+    } else {
+        Start-Process -FilePath $script:Launcher -WorkingDirectory $script:Root
+        Write-Log '已启动一条龙。' 'OK'
+    }
 }
 
 # ---------- 入口 ----------
